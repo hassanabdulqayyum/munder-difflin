@@ -67,17 +67,18 @@ export function realtimeActionTools(): ReturnType<typeof tool>[] {
     tool({
       name: 'dispatch_agent',
       description:
-        'Give an agent a task as a structured 4-part work order (objective, context, constraints, done-when) delivered to their inbox. Soft action — runs immediately. Use for "have Jim build X" or "ask Oscar to investigate Y".',
+        'Assign one Outcome Owner through a persistent outcome charter. State only the world-after, human need, unacceptable outcomes, blind receipts, and any owner gate; never prescribe tasks, tools, methods, or sequencing. Soft action — runs immediately.',
       parameters: {
         type: 'object',
         properties: {
           agentId: { type: 'string', description: 'Agent name or id to dispatch to.' },
-          objective: { type: 'string', description: 'The goal — what they should accomplish.' },
-          context: { type: 'string', description: 'Optional. Background they need.' },
-          constraints: { type: 'string', description: 'Optional. Limits / guardrails to respect.' },
-          doneWhen: { type: 'string', description: 'Optional. The definition of done.' }
+          worldAfter: { type: 'string', description: 'The observable world that should be true afterward.' },
+          humanNeed: { type: 'string', description: 'Optional. Why the human needs that world-after.' },
+          unacceptableOutcomes: { type: 'string', description: 'Optional. Outcome-level failures that must not be accepted.' },
+          receipts: { type: 'string', description: 'Optional. Blind evidence that can prove the world-after is true.' },
+          ownerGate: { type: 'string', description: 'Optional. A decision that must return to the Purpose Steward or human.' }
         },
-        required: ['agentId', 'objective'],
+        required: ['agentId', 'worldAfter'],
         additionalProperties: false
       },
       execute: (input) => act('dispatch', input)
@@ -200,7 +201,7 @@ export function realtimeActionTools(): ReturnType<typeof tool>[] {
     tool({
       name: 'kill_agent',
       description:
-        'Terminate a running agent (closes its terminal, archives it). DESTRUCTIVE — does NOT run immediately; returns an echo-back and asks for verbal confirmation. After the user confirms, call confirm_action. Killing the god orchestrator or all agents at once is forbidden.',
+        'Terminate a running agent (closes its terminal, archives it). DESTRUCTIVE — does NOT run immediately; returns an echo-back and asks for verbal confirmation. After the user confirms, call confirm_action. Killing the Purpose Steward or all agents at once is forbidden.',
       parameters: {
         type: 'object',
         properties: { agentId: { type: 'string', description: 'Agent name or id to kill.' } },
@@ -319,7 +320,7 @@ export function realtimeActionTools(): ReturnType<typeof tool>[] {
     tool({
       name: 'clear_agent_context',
       description:
-        "Queue a context clear (/clear) for one agent — wipes its working memory of the current conversation; delivery waits until the agent is idle. DESTRUCTIVE — returns an echo-back and asks for verbal confirmation ('clear' or 'confirm'). After the user confirms, call confirm_action. Allowed on the god orchestrator too (it can resume its session).",
+        "Queue a context clear (/clear) for one agent — wipes its working memory of the current conversation; delivery waits until the agent is idle. DESTRUCTIVE — returns an echo-back and asks for verbal confirmation ('clear' or 'confirm'). After the user confirms, call confirm_action. Allowed on the Purpose Steward too (it can resume its session).",
       parameters: {
         type: 'object',
         properties: { agentId: { type: 'string', description: 'Agent name or id whose context to clear.' } },
@@ -350,7 +351,7 @@ export function realtimeActionTools(): ReturnType<typeof tool>[] {
           label: { type: 'string', description: 'Short name for the schedule.' },
           prompt: { type: 'string', description: 'The message the agent receives each time it fires.' },
           intervalMinutes: { type: 'number', description: 'How often it fires, in minutes (min 5). Default 60.' },
-          to: { type: 'string', description: 'Target agent name or id. Default: the god orchestrator.' }
+          to: { type: 'string', description: 'Target agent name or id. Default: the Purpose Steward.' }
         },
         required: ['label', 'prompt'],
         additionalProperties: false

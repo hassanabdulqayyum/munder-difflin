@@ -220,8 +220,8 @@ interface State {
   setGodStatus: (status: GodStatus) => void;
   select: (id: string) => void;
   updateAgent: (id: string, patch: Partial<Agent>) => void;
-  /** Copy durable hive roles onto roster descriptions (and the reverse is a
-   *  no-op when the roster already has a real job string). */
+  /** Copy authoritative hive roles onto roster descriptions. A durable roster
+   *  value is only a fallback for a missing/transient registry entry. */
   syncDescriptionsFromRoles: (roles: Record<string, string>) => void;
   /** Persist a display-name change to both the hive registry and renderer roster.
    *  The agent id and all id-derived paths remain unchanged. */
@@ -713,7 +713,7 @@ export const useStore = create<State>((set, get) => ({
       const apply = (list: Agent[]): Agent[] => {
         let changed = false;
         const next = list.map((a) => {
-          const description = preferredAgentRole(a.description, roles[a.id], !!a.isGod);
+          const description = preferredAgentRole(roles[a.id], a.description, !!a.isGod);
           if (description === a.description) return a;
           changed = true;
           return { ...a, description };

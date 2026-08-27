@@ -26,12 +26,15 @@ export interface EditAgentModalProps {
 
 /**
  * Compact post-hire editor for Identity / Engine / Briefing. Mirrors the Add
- * Agent fields that matter after spawn; save only patches the durable roster
- * via updateAgent (engine changes apply on the next restart).
+ * Agent fields that matter after spawn. Identity changes are confirmed by MAIN
+ * first so registry.json, identity.md and the durable roster cannot drift.
  */
 export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
   const updateAgent = useStore((s) => s.updateAgent);
+  const renameAgent = useStore((s) => s.renameAgent);
   const [config, setConfig] = useState<HarnessConfig | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const [name, setName] = useState(agent.name);
   const [character, setCharacter] = useState<OfficeCharacterName>(agent.character);
@@ -56,6 +59,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
     setModel(agent.model);
     setDescription(agent.description);
     setGoal(agent.goal ?? '');
+    setSaveError(null);
   }, [agent.id]);
 
   const pickProvider = (id: AgentProvider) => {
@@ -70,7 +74,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
 
   const preset = providerPreset(provider);
 
-  const save = () => {
+  const save = async () => {
     const trimmedName = name.trim() || agent.name;
     const trimmedDescription = description.trim() || 'a fresh harness';
     const trimmedGoal = goal.trim();
@@ -78,22 +82,41 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
       ? buildSpawnCommand(config, model, provider)
       : agent.command;
 
-    updateAgent(agent.id, {
-      name: trimmedName,
-      character,
-      accent,
-      provider,
-      model,
-      command,
-      description: trimmedDescription,
-      goal: trimmedGoal || undefined
-    });
-    onClose();
+    setSaving(true);
+    setSaveError(null);
+    try {
+      // registry.role is the identity source of truth. MAIN also refreshes
+      // identity.md, so a successful save survives both renderer reloads and
+      // agent respawns instead of relying on the next bootstrap sync effect.
+      const roleResult = await window.cth.hivePatchAgentRole(agent.id, trimmedDescription);
+      if (!roleResult.ok) throw new Error(roleResult.error ?? 'Could not save the agent description');
+
+      if (trimmedName !== agent.name) {
+        const renameResult = await renameAgent(agent.id, trimmedName);
+        if (!renameResult.ok) throw new Error(renameResult.error ?? 'Could not rename the agent');
+      }
+
+      updateAgent(agent.id, {
+        name: trimmedName,
+        character,
+        accent,
+        provider,
+        model,
+        command,
+        description: trimmedDescription,
+        goal: trimmedGoal || undefined
+      });
+      onClose();
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : 'Could not save the agent');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
     <div
-      onClick={onClose}
+      onClick={saving ? undefined : onClose}
       style={{
         position: 'fixed', inset: 0,
         background: 'rgba(26, 19, 32, 0.6)',
@@ -280,10 +303,17 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
               </div>
             </div>
 
+            {saveError && (
+              <div role="alert" style={{ color: 'var(--cth-coral)', fontSize: 12, lineHeight: '16px' }}>
+                {saveError}
+              </div>
+            )}
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 4 }}>
-              <PixelButton variant="ghost" size="md" onClick={onClose}>cancel</PixelButton>
+              <PixelButton variant="ghost" size="md" onClick={onClose} disabled={saving}>cancel</PixelButton>
               <div style={{ flex: 1 }} />
-              <PixelButton variant="primary" size="md" onClick={save}>save changes</PixelButton>
+              <PixelButton variant="primary" size="md" onClick={() => { void save(); }} disabled={saving}>
+                {saving ? 'saving…' : 'save changes'}
+              </PixelButton>
             </div>
           </div>
         </PixelPanel>

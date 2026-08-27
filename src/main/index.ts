@@ -4359,6 +4359,7 @@ registerRealtimeActionIpc({
   hiveWriteTasks: (tasks) => hive.writeTasks(tasks),
   hiveRegistry: () => hive.registry(),
   hiveLog: (event) => hive.appendLog(event),
+  hiveCreateOutcomeCharter: (ownerId, input) => hive.createOutcomeCharter(ownerId, input),
   controlPause: (id, on) => control.pause(id, on),
   controlSteer: (id, text) => control.steer(id, text),
   controlHalt: (id) => control.halt(id),

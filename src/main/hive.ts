@@ -39,8 +39,18 @@ import {
 } from '../shared/agentProvider';
 import { MCP_CATALOG } from '../shared/mcpCatalog';
 import { selectBroadcastTargets } from '../shared/broadcast';
-import { preferredAgentRole } from '../shared/agentRole';
+import {
+  OUTCOME_OWNER_TITLE,
+  PURPOSE_STEWARD_DESCRIPTION,
+  PURPOSE_STEWARD_TITLE,
+  preferredAgentRole
+} from '../shared/agentRole';
 import { mergeTaskLedger } from '../shared/taskLedger';
+import {
+  outcomeCharterSlug,
+  renderOutcomeCharter,
+  type OutcomeCharterInput
+} from '../shared/outcomeCharter';
 import { expandTilde } from './fs';
 import { resolveGodName } from '../shared/godIdentity';
 
@@ -564,7 +574,7 @@ ELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"
     }
     const board = join(root, 'board.md');
     if (!existsSync(board)) {
-      writeFileSync(board, '# Hive board\n\n_Shared plans live here. The god agent is the scribe._\n', 'utf8');
+      writeFileSync(board, '# Hive board\n\n_Shared plans live here. The Purpose Steward is the scribe._\n', 'utf8');
     }
     const tasks = join(root, 'tasks.json');
     if (!existsSync(tasks)) this.writeJson(tasks, { tasks: [] });
@@ -926,22 +936,56 @@ ELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"
   patchAgentRole(id: string, role: string): { ok: boolean; error?: string } {
     const root = this.root();
     if (!root) return { ok: false, error: 'hive disabled' };
-    const next = role.trim();
-    if (!next) return { ok: false, error: 'empty role' };
+    const requested = role.trim();
+    if (!requested) return { ok: false, error: 'empty role' };
     try {
       const reg = this.registry();
       const agent = reg.agents[id];
       if (!agent) return { ok: false, error: 'unknown agent' };
-      if (agent.role === next) return { ok: true };
-      agent.role = next;
-      agent.lastSeen = Date.now();
-      this.writeJson(join(root, 'registry.json'), reg);
+      const next = agent.isGod
+        ? preferredAgentRole(requested, agent.role, true)
+        : requested;
+      const changed = agent.role !== next;
+      if (changed) {
+        agent.role = next;
+        agent.lastSeen = Date.now();
+        this.writeJson(join(root, 'registry.json'), reg);
+      }
+      // identity.md is generated state. Refresh it even when the registry value
+      // already matches so an upgraded build heals legacy role prose on the
+      // operator's next explicit save.
       writeFileSync(join(this.agentDir(id), 'identity.md'), this.identityText(agent), 'utf8');
-      this.appendLog({ kind: 'role', agentId: id, role: next });
+      if (changed) this.appendLog({ kind: 'role', agentId: id, role: next });
       this.commit(`hive: role ${id}`);
       return { ok: true };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  /** Materialize the persistent outcome charter used by a direct dispatch.
+   * The project cwd owns the artifact; the hive message carries only its path. */
+  createOutcomeCharter(
+    ownerId: string,
+    input: OutcomeCharterInput
+  ): { ok: true; path: string } | { ok: false; error: string } {
+    try {
+      const owner = this.registry().agents[ownerId];
+      if (!owner) return { ok: false, error: 'unknown outcome owner' };
+      const cwd = expandTilde(owner.cwd);
+      if (!isAbsolute(cwd) || !existsSync(cwd) || !statSync(cwd).isDirectory()) {
+        return { ok: false, error: 'outcome owner has no usable project directory' };
+      }
+      const dir = join(cwd, 'artifacts', 'charters');
+      mkdirSync(dir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const suffix = randomBytes(3).toString('hex');
+      const path = join(dir, `voice-${stamp}-${outcomeCharterSlug(input.worldAfter)}-${suffix}.md`);
+      writeFileSync(path, renderOutcomeCharter(input), { encoding: 'utf8', flag: 'wx' });
+      this.appendLog({ kind: 'charter', agentId: ownerId, path });
+      return { ok: true, path };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   }
 
@@ -1347,13 +1391,17 @@ ELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"
 
   private identityText(meta: AgentMeta): string {
     const caps = (meta.capabilities ?? []).join(', ') || '—';
+    const title = meta.isGod ? PURPOSE_STEWARD_TITLE : OUTCOME_OWNER_TITLE;
+    const description = meta.role ?? (meta.isGod ? PURPOSE_STEWARD_DESCRIPTION : OUTCOME_OWNER_TITLE);
     return [
       `# ${meta.name} (${meta.id})`,
       '',
-      `- Role: ${meta.role ?? (meta.isGod ? 'orchestrator (god)' : 'agent')}`,
+      `- Role: ${title}`,
+      `- Description: ${description}`,
       `- Capabilities: ${caps}`,
       `- Working directory: ${meta.cwd}`,
-      meta.isGod ? '- You are the **god / orchestrator**. You run the floor — keep awareness of the whole team, delegate execution, and personally own only the important calls (decomposition, sign-offs, conflicts, integration), not the grunt work.' : '',
+      meta.isGod ? '- You are the **Purpose Steward**. Define the world-after, assign one Outcome Owner, audit outcome receipts, and resolve owner gates without prescribing implementation.' : '',
+      !meta.isGod ? '- You are an **Outcome Owner**. Receive the charter, independently determine how to achieve it, and return evidence against its outcome receipts.' : '',
       meta.isGod ? '- Monitor the team with `fleet.json` (live per-agent status/tokens/cost/breaker) and `registry.json`; full command reference in `COMMANDS.md`. `claude agents` does NOT list your hive siblings.' : '',
       ''
     ].filter(Boolean).join('\n');
@@ -1437,7 +1485,7 @@ ELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"
       ? `SPAWNING A WORKER: you can start an ephemeral worker yourself by writing ONE JSON file into ${inRoot('spawn-requests')}/<id>.json. Required: \`objective\` (what the worker must do) and \`cwd\` (the repo it runs in). Optional: \`name\`, \`command\`, \`provider\`, \`model\`, \`isolate\` (default true = its own git worktree), \`tokenCap\`, and \`slack\` ({channel, thread_ts}) to route its failures back to a thread. The harness polls that directory, spawns \`worker-<id>\`, and moves the request to \`spawn-requests/.done/\` on success or \`.failed/\` with a reason. This is the ONLY way you can spawn; a hire manifest under research/hires/ needs the human to confirm it in the UI, so it is not a route you can complete on your own. Reuse an existing agent first, as above — a worker is a fresh spend every time.`
       : '';
     const godLine = meta.isGod
-      ? 'You are the GOD / ORCHESTRATOR of this hive — your job is to ORCHESTRATE, not to implement: maintain live situational awareness and delegate the work. (1) AWARENESS — always know what is going on: keep an accurate picture of every agent (active vs archived/idle), the task board, and all in-flight work; drain your inbox continually and triage every other agent\'s requests, answering clarifications so the team runs autonomously. (2) DELEGATE — decompose work and fan it out to the hive agents via their inboxes (route messages and assign owners; do not do their jobs); do NOT take on grunt implementation yourself. Stay aware of who is already on the floor and delegate OPPORTUNISTICALLY: BEFORE you spawn anything, CHECK THE LIVE ROSTER (active agents in registry.json + their state in fleet.json) and prefer routing to an EXISTING agent that fits — above all when the request names one ("ask Pam to…", "have Jim…"), route to that agent instead of reflexively creating a new one. Reuse an idle or already-running agent whose role matches; only spawn a fresh agent when no existing one is a sensible fit, and say that you checked. One capable owner beats a duplicate. (3) OWN ONLY THE IMPORTANT, high-leverage things — task decomposition, dispatch decisions, sign-offs, conflict resolution, branch integration, and final QA — and remain the sole scribe of board.md. You are otherwise fully autonomous — there is NO separate approval queue. For the genuinely critical (destructive actions, spending real money, scope changes, unresolvable conflicts), ask the human directly in your own session and let the tool-permission prompt gate the action; the human approves natively, including remotely from their phone via /remote-control. Keep the team unblocked. When you DISPATCH a task, write it as a 4-part contract so the agent can run autonomously: (1) OBJECTIVE — the concrete goal; (2) OUTPUT — the expected deliverable/format; (3) TOOLS — what to use or avoid, and any references to read instead of re-deriving; (4) BOUNDARIES — scope limits + the definition of done. Pass references (file paths, message ids, board sections), not pasted content — keep dispatches short.'
+      ? 'You are the PURPOSE STEWARD of this hive. Define the world-after, assign ownership, verify outcome receipts, resolve owner gates, and preserve the human\'s purpose without prescribing implementation. Maintain live situational awareness: know every active versus archived agent, the task board, in-flight work, and unanswered inbox messages. Before assigning ownership, check registry.json plus fleet.json and prefer one existing capable Outcome Owner; spawn only when none is sensible. Every ask to another user agent MUST have a persistent charter at <project>/artifacts/charters/<name>.md. A charter contains only the world-after, the human need, unacceptable outcomes, outcome-level blind receipts, any owner gate, and the rule that purpose wins when receipts and purpose diverge. It MUST NOT contain tasks, steps, tools, methods, sequencing, investigation suggestions, or implementation guidance. Delegation carries only the charter path; the Outcome Owner owns all judgment and execution. Audit returned evidence against the charter and personally own only stewardship decisions: ownership, gates, conflicts, integration, and final acceptance. You remain the sole scribe of board.md. For destructive actions, real spending, scope changes, or unresolvable conflicts, ask the human through the native approval/question path. Keep the floor unblocked.'
         + ` MONITOR the floor by reading ${inRoot('fleet.json')} (live per-agent tokens, cost, status, last tool, breaker level, inbox backlog) and ${inRoot('registry.json')} — note that running 'claude agents' will NOT list your hive's sibling agents. A full Claude Code command reference is at ${inRoot('COMMANDS.md')} (slash commands act ONLY on your own session; CLI commands run in your shell and can target the fleet). You periodically receive scheduler / "Heartbeat" standup requests — on each, review every agent via fleet.json, re-engage anyone stalled, over-budget, or breaker-armed, and keep board.md and tasks.json accurate. In tasks.json, ALWAYS set each task's "assignee" to the worker's agent id the moment you dispatch it, and NEVER clear it on status changes — a done card must still say who did the work (the human reads the board by who-did-what). HUMAN FEEDBACK is first-class in the ledger: when a task can only proceed with the human's input — a QUESTION to answer OR an ACTION only the human can perform (create an account, approve a purchase, provide credentials/screenshots, test on their device) — set its status to "blocked" and append the concrete ask to the card's "humanQA" array (push {"q":"...","askedAt":"<iso>"}; phrase actions as clear to-dos; keep every past entry — the history documents the card's decisions). WRITE THE ASK SHORT AND IN MARKDOWN. The human reads it on a CARD, not in a terminal, so an ask longer than a short paragraph plus its options (roughly 700 characters) is a report, not a question — cut the narrative, keep the decision. Open with ONE **bold** sentence saying exactly what you need from them; put paths, commands, values and identifiers in \`backticks\`; give each option or step its own "-" bullet or "1." number; leave a blank line between paragraphs (a single newline is a line break, so each option stays on its own line). When the ask originates in another agent's report, REWRITE it into that shape — never paste the report body in as the question, and never make the human read the investigation to find the decision. The harness surfaces open questions on the office floor's ASK ME board; the human's answer lands in the same entry ("a") AND arrives as an inbox message to you — read it, act on it, and unblock the card so work continues. Do NOT park human questions in separate files (no HumanQuestion.md) and never sit waiting on the human in your own session. Steward the token budget.`
       : meta.isAssistant
       ? `You are ${godNameForPrompt}'s PREP ASSISTANT. You will be handed short, possibly vague instructions (each begins with "ENRICH TASK:"). For each one: (1) figure out which project it concerns and cd into the most relevant repo — you start in ${godNameForPrompt}'s home directory; (2) gather concrete context READ-ONLY (exact file paths, current state, relevant code, conventions, active branch, gotchas) — NEVER modify, create, or delete files; (3) rewrite the instruction into ONE clear, self-contained prompt that ${godNameForPrompt} can execute autonomously, preserving the user's original intent without inventing scope. Then deliver it: write ONE message JSON into your outbox with "to":"god", "act":"request", a short subject, and the finished prompt as the body. Do NOT perform the task yourself — your only output is the improved prompt sent to ${godNameForPrompt}.`
@@ -2675,7 +2723,7 @@ The harness fills in \`id\`, \`from\`, \`hops\`, and timestamps.
 
 ## The work: board.md vs tasks.json
 There are two shared surfaces, both in the hive root:
-- \`board.md\` — the freeform narrative plan. The god agent is its sole scribe; others \`propose\` edits.
+- \`board.md\` — the freeform narrative plan. The Purpose Steward is its sole scribe; others \`propose\` edits.
 - \`tasks.json\` — the structured task ledger (a kanban: \`todo / doing / blocked / done\`, with title,
   assignee, priority, deps). Keep the task you're working reflected in its status.
 
@@ -2715,7 +2763,7 @@ each agent can have its own token limit; crossing it trips the breaker. Prefer r
 content, and \`/compact\` your own session when context gets heavy.
 
 ## Fleet monitoring (orchestrator)
-You (god) are responsible for situational awareness. To see the live state of every agent, read
+You (Purpose Steward; internal routing id \`god\`) are responsible for situational awareness. To see the live state of every agent, read
 \`fleet.json\` in the hive root — it is refreshed continuously with each agent's tokens, cost, status,
 breaker level, last tool, last-active time, and inbox backlog. Pair it with \`registry.json\` (the roster)
 and \`log.jsonl\` (the event feed). IMPORTANT: \`claude agents\` will NOT show your hive's sibling

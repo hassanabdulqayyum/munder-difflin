@@ -9,6 +9,23 @@
 
 const TRANSIENT_ROLE_RE = /^(on\s+)?standby$|^(idle|awaiting|paused|resumed|working|thinking|archived|starting up|reconnecting…?|running the floor|a fresh harness)$/i;
 
+/** Human-facing charter vocabulary. Internal `god` / `godId` / `isGod`
+ * identifiers remain unchanged because they are routing and privilege keys. */
+export const PURPOSE_STEWARD_TITLE = 'Purpose Steward';
+export const PURPOSE_STEWARD_DESCRIPTION = 'Defines outcomes, assigns owners, and verifies results.';
+export const OUTCOME_OWNER_TITLE = 'Outcome Owner';
+
+/** Defaults emitted by older builds. Treat them as migration sentinels rather
+ * than user-authored roles, so one restart heals an existing hive. */
+const LEGACY_PURPOSE_STEWARD_ROLES = new Set([
+  'orchestrator (god)',
+  'god — runs the floor, triages requests, escalates only critical calls to you'
+]);
+
+export function isLegacyPurposeStewardRole(text: string | undefined | null): boolean {
+  return LEGACY_PURPOSE_STEWARD_ROLES.has((text ?? '').trim());
+}
+
 export function isDurableRole(text: string | undefined | null): boolean {
   const value = (text ?? '').trim();
   if (!value) return false;
@@ -27,11 +44,14 @@ export function preferredAgentRole(
 ): string {
   const incoming = (candidate ?? '').trim();
   const existing = (fallback ?? '').trim();
+  if (isGod) {
+    if (isDurableRole(incoming) && !isLegacyPurposeStewardRole(incoming)) return incoming;
+    if (isDurableRole(existing) && !isLegacyPurposeStewardRole(existing)) return existing;
+    return PURPOSE_STEWARD_DESCRIPTION;
+  }
   if (isDurableRole(incoming)) return incoming;
   if (isDurableRole(existing)) return existing;
-  if (incoming) return incoming;
-  if (existing) return existing;
-  return isGod ? 'orchestrator (god)' : 'agent';
+  return OUTCOME_OWNER_TITLE;
 }
 
 /** Role to send on spawn/restart. Omit a transient roster caption so the hive
@@ -41,7 +61,7 @@ export function roleForHiveSpawn(agent: {
   isGod?: boolean;
   isAssistant?: boolean;
 }): string | undefined {
-  if (agent.isGod) return preferredAgentRole(agent.description, 'orchestrator (god)', true);
+  if (agent.isGod) return preferredAgentRole(agent.description, PURPOSE_STEWARD_DESCRIPTION, true);
   if (agent.isAssistant) {
     return preferredAgentRole(agent.description, "Michael's prep assistant");
   }

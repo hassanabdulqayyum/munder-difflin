@@ -17,7 +17,12 @@ import {
 import { DEFAULT_CONTEXT_TRIGGER, type ContextRule } from '../../../shared/triggers';
 import type { AgentProvider } from '../../../shared/agentProvider';
 import { bridgeOf, providerPreset } from '../../../shared/agentProvider';
-import { isDurableRole, preferredAgentRole, roleForHiveSpawn } from '../../../shared/agentRole';
+import {
+  PURPOSE_STEWARD_DESCRIPTION,
+  isDurableRole,
+  preferredAgentRole,
+  roleForHiveSpawn
+} from '../../../shared/agentRole';
 import { inboxNudgeText } from '../../../shared/hiveNudge';
 import { resolveGodName } from '../../../shared/godIdentity';
 import { acquireTerminal, resetTerminal, isTerminalAutomationSafe } from '@/components/terminalPool';
@@ -395,6 +400,15 @@ export function useHive(config: HarnessConfig | null): void {
       // every respawn even though the registry still has it right.
       const reg = await window.cth.hiveRegistry().catch(() => null);
       const godName = resolveGodName(reg?.agents?.[GOD_ID]?.name);
+      // The registry role is durable identity. Older builds supplied a durable
+      // hard-coded role on every spawn, which beat the saved value and reverted
+      // edits. Resolve the legacy/default migration once, then send and render
+      // the exact same value.
+      const godRole = preferredAgentRole(
+        reg?.agents?.[GOD_ID]?.role,
+        PURPOSE_STEWARD_DESCRIPTION,
+        true
+      );
 
       const godProvider = config.godProvider ?? 'claude';
       const godModel = config.godModel;
@@ -414,7 +428,7 @@ export function useHive(config: HarnessConfig | null): void {
         // fresh session. Without this the most important context on the floor —
         // the orchestrator's — was lost on every restart.
         resume: true,
-        hive: { id: GOD_ID, name: godName, provider: godProvider, cwd: config.harnessHome!, isGod: true, role: 'orchestrator (god)' }
+        hive: { id: GOD_ID, name: godName, provider: godProvider, cwd: config.harnessHome!, isGod: true, role: godRole }
       });
       if (cancelled) { godSpawning.current = false; return; }
       if (!res.ok) { godSpawning.current = false; useStore.getState().setGodStatus('failed'); return; }
@@ -423,7 +437,7 @@ export function useHive(config: HarnessConfig | null): void {
         name: godName,
         character: 'michael',
         accent: 'lemon',
-        description: 'god — runs the floor, triages requests, escalates only critical calls to you',
+        description: godRole,
         project: 'hive',
         tmuxTarget: '',
         cwd: config.harnessHome!,

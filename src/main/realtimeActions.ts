@@ -40,6 +40,7 @@ import type { ScheduledMission } from './config';
 import { inferAgentProvider } from '../shared/agentProvider';
 import { clearCommandForProvider } from '../shared/providerAutomation';
 import { resolveGodName } from '../shared/godIdentity';
+import type { OutcomeCharterInput } from '../shared/outcomeCharter';
 
 export const VOICE_ACTOR = 'michael-voice';
 
@@ -61,6 +62,7 @@ export interface RealtimeActionDeps {
   hiveWriteTasks(tasks: HiveTask[]): void;
   hiveRegistry(): Registry;
   hiveLog(event: Record<string, unknown>): void;
+  hiveCreateOutcomeCharter(ownerId: string, input: OutcomeCharterInput): { ok: true; path: string } | { ok: false; error: string };
   controlPause(agentId: string, on: boolean): void;
   controlSteer(agentId: string, text: string): void;
   controlHalt(agentId: string): void;
@@ -289,7 +291,7 @@ function attribute(deps: RealtimeActionDeps, verb: string, target: string, extra
         to: 'god',
         act: 'inform',
         subject: `voice action: ${verb} ${target}`,
-        body: `${godName} (voice orchestrator, ${VOICE_ACTOR}) just did: ${verb} on ${target}${detail}. Heads-up so we don't duplicate — the board is the single source of truth.`
+        body: `${godName} (voice Purpose Steward interface, ${VOICE_ACTOR}) just did: ${verb} on ${target}${detail}. Heads-up so we don't duplicate — the board is the single source of truth.`
       },
       VOICE_ACTOR
     );
@@ -317,22 +319,30 @@ function execDispatch(deps: RealtimeActionDeps, a: Record<string, unknown>): Act
   const reg = deps.hiveRegistry();
   const r = resolveAgent(str(a.agentId) || str(a.target) || str(a.name), reg);
   if ('error' in r) return { ok: false, spoken: r.error };
-  const objective = str(a.objective) || str(a.task) || str(a.message);
-  if (!objective) return { ok: false, spoken: 'What should I dispatch? I need an objective.' };
-  // 4-part contract → the agent's inbox.
-  const body =
-    `OBJECTIVE: ${objective}\n` +
-    `CONTEXT: ${str(a.context) || '(none given)'}\n` +
-    `CONSTRAINTS: ${str(a.constraints) || '(use your judgement; respect the guardrails)'}\n` +
-    `DONE WHEN: ${str(a.doneWhen) || str(a.done) || 'you report the outcome back to god'}`;
+  const objective = str(a.worldAfter) || str(a.objective) || str(a.task) || str(a.message);
+  if (!objective) return { ok: false, spoken: 'What world-after should the owner achieve?' };
+  const charter = deps.hiveCreateOutcomeCharter(r.id, {
+    worldAfter: objective,
+    humanNeed: str(a.humanNeed) || str(a.context) || undefined,
+    unacceptableOutcomes: str(a.unacceptableOutcomes) || str(a.constraints) || undefined,
+    receipts: str(a.receipts) || str(a.doneWhen) || str(a.done) || undefined,
+    ownerGate: str(a.ownerGate) || undefined
+  });
+  if (!charter.ok) return { ok: false, spoken: `I couldn't write the outcome charter: ${charter.error}.` };
   const msg = deps.hiveSend(
-    { to: r.id, act: 'request', subject: `Voice dispatch: ${objective.slice(0, 60)}`, body, requires_reply: true },
+    {
+      to: r.id,
+      act: 'request',
+      subject: `Outcome charter: ${objective.slice(0, 60)}`,
+      body: charter.path,
+      requires_reply: true
+    },
     VOICE_ACTOR
   );
-  attribute(deps, 'dispatch', r.id, { objective: objective.slice(0, 120) });
+  attribute(deps, 'dispatch', r.id, { objective: objective.slice(0, 120), charter: charter.path });
   // rt-12: register so the completion watcher can tell us when r.id finishes.
   deps.trackDispatch?.({ correlationId: msg.id, targetAgentId: r.id, objective, dispatchedAt: Date.now(), dispatchMessageId: msg.id });
-  return { ok: true, spoken: `Dispatched to ${r.name}: ${objective.slice(0, 80)}.` };
+  return { ok: true, spoken: `Assigned ${r.name} the outcome charter: ${objective.slice(0, 80)}.` };
 }
 
 function execSteer(deps: RealtimeActionDeps, a: Record<string, unknown>): ActionResult {
@@ -610,7 +620,7 @@ function proposeDestructive(deps: RealtimeActionDeps, verb: string, a: Record<st
     // clear_context on god is ALLOWED behind confirm — it's recoverable
     // (sessions resume) and "clear Michael's context" is a real operator need.
     if (r.isGod && verb !== 'clear_context')
-      return { ok: false, spoken: `${verb} on the god orchestrator is voice-forbidden. That has to be done in the UI.` };
+      return { ok: false, spoken: `${verb} on the Purpose Steward is voice-forbidden. That has to be done in the UI.` };
 
     const commit =
       verb === 'kill' ? buildKill(deps, r)
