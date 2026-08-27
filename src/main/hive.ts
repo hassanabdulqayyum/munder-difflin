@@ -191,6 +191,13 @@ export interface SpawnInjection {
 
 const HOP_CAP = 12;
 
+/** Try a real Node executable before using Electron as the fallback runtime. */
+const REAL_NODE_FIRST_SHELL = [
+  'for node in /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do',
+  '  if [ -x "$node" ]; then exec "$node" "$@"; fi',
+  'done'
+].join('\n');
+
 function sleepSync(ms: number): void {
   const sab = new SharedArrayBuffer(4);
   Atomics.wait(new Int32Array(sab), 0, 0, ms);
@@ -421,7 +428,13 @@ export class HiveManager {
       if (process.platform === 'win32') {
         writeFileSync(p, `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" %*\r\n`, 'utf8');
       } else {
-        writeFileSync(p, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"\n`, 'utf8');
+        writeFileSync(p, `#!/bin/sh
+# Prefer a real Node executable. Electron's Chromium self-signature check can
+# write SecCodeCheckValidity to stderr when Electron is used as Node; Claude
+# treats hook stderr as a hook error even when the hook exits 0.
+${REAL_NODE_FIRST_SHELL}
+ELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"
+`, 'utf8');
         chmodSync(p, 0o755);
       }
     } catch (e) {
@@ -492,7 +505,11 @@ export class HiveManager {
         );
       } else {
         const p = join(dir, 'node');
-        writeFileSync(p, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"\n`, 'utf8');
+        writeFileSync(p, `#!/bin/sh
+# Keep hook and agent helper launches quiet on macOS when a system Node exists.
+${REAL_NODE_FIRST_SHELL}
+ELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"
+`, 'utf8');
         chmodSync(p, 0o755);
       }
     } catch (e) {
@@ -507,11 +524,8 @@ export class HiveManager {
     return [launcher ? `"${launcher}"` : 'node', `"${script}"`, ...args].join(' ');
   }
 
-  /** Same, but UNQUOTED — for the CLIs whose hook config mangles embedded quotes
-   *  (agy on cmd.exe) or stores the command in a quote-sensitive literal (codex's
-   *  single-quoted TOML). Safe because both the hive root and the launcher inside
-   *  it are space-free by construction; this only preserves each installer's
-   *  existing quoting convention while swapping `node` for the bundled runtime. */
+  /** Same, but UNQUOTED — kept for hook formats that require quote-free command
+   *  text, such as agy on cmd.exe and Gemini's settings file. */
   private nodeRunUnquoted(script: string, ...args: string[]): string {
     return [this.nodeLauncher() ?? 'node', script, ...args].join(' ');
   }
@@ -2026,7 +2040,7 @@ export class HiveManager {
           'SessionStart', 'UserPromptSubmit', 'PreCompact', 'PostCompact'];
         config += '\n# --- munder-hive lifecycle hooks (auto-generated; do not edit) ---\n';
         for (const ev of events) {
-          config += `\n[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = '${this.nodeRunUnquoted(shim)}'\ntimeout = 30\n`;
+          config += `\n[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = '${this.nodeRun(shim)}'\ntimeout = 30\n`;
         }
       }
       writeFileSync(join(home, 'config.toml'), config, 'utf8');

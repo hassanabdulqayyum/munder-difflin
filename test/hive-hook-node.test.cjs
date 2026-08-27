@@ -5,9 +5,9 @@
  * of `node "<shim>"` therefore exits 127 — "node: command not found" — on every
  * machine where node lives in a shell-managed prefix (nvm, volta, Homebrew).
  *
- * The fix is `<hive>/bin/hive-node`: a one-line wrapper around Electron's OWN
- * bundled node (`ELECTRON_RUN_AS_NODE=1 exec "<execPath>"`). Every hook installer
- * must route through it.
+ * The fix is `<hive>/bin/hive-node`: a wrapper that tries known real-Node paths
+ * first, then falls back to Electron's bundled node. Every hook installer must
+ * route through it.
  *
  * A wrapper SCRIPT rather than an inline `ELECTRON_RUN_AS_NODE=1 "<exe>" …`
  * prefix, because that prefix is POSIX-sh syntax and a hard error under cmd.exe —
@@ -20,13 +20,14 @@ const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const loadTs = require('./load-ts.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
 const POSIX = process.platform !== 'win32';
 const STRIPPED_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+const REAL_NODE_FIRST_LOOP = /for node in \/opt\/homebrew\/bin\/node \/usr\/local\/bin\/node \/usr\/bin\/node;[\s\S]*if \[ -x "\$node" \]; then exec "\$node" "\$@"; fi/;
 
 function tmpHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'md-hive-node-'));
@@ -81,10 +82,12 @@ function hookCommandsUnder(home) {
 
 const usesLauncher = (cmd, launcher) => cmd.startsWith(launcher) || cmd.startsWith(`"${launcher}"`);
 
-async function run(cmd, env) {
+async function run(cmd, env, event = 'Stop') {
   return new Promise((resolve) => {
     const child = spawn('/bin/sh', ['-c', cmd], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
     let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d; });
     child.stderr.on('data', (d) => { stderr += d; });
     // These commands are EXPECTED to exit before the payload lands — the control
     // case below asserts `node "<shim>"` exits 127 under a stripped PATH. A child
@@ -98,8 +101,8 @@ async function run(cmd, env) {
     child.stdin.on('error', (e) => {
       if (e.code !== 'EPIPE') stderr += `stdin: ${e.message}\n`;
     });
-    child.stdin.end(JSON.stringify({ hook_event_name: 'Stop', session_id: 's1' }));
-    child.on('close', (code) => resolve({ code, stderr }));
+    child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: 's1' }));
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
   });
 }
 
@@ -112,9 +115,101 @@ test('ensureHive writes an executable bundled-node launcher', async (t) => {
   const launcher = launcherIn(home);
   assert.equal(fs.existsSync(launcher), true);
   const body = fs.readFileSync(launcher, 'utf8');
-  assert.match(body, /ELECTRON_RUN_AS_NODE=1/, 'without this the binary opens a second app window');
+  assert.match(body, /ELECTRON_RUN_AS_NODE=1/, 'the Electron fallback keeps the bundled runtime available');
   assert.ok(body.includes(process.execPath), 'execPath is re-baked each bootstrap so an app move/update heals');
-  if (POSIX) assert.ok(fs.statSync(launcher).mode & 0o111, 'must be executable');
+  if (POSIX) {
+    assert.ok(fs.statSync(launcher).mode & 0o111, 'must be executable');
+    assert.match(body, REAL_NODE_FIRST_LOOP,
+      'the launcher must try real Node before Electron');
+
+    const runtime = path.join(home, 'hive', 'bin', 'runtime', 'node');
+    const runtimeBody = fs.readFileSync(runtime, 'utf8');
+    assert.match(runtimeBody, REAL_NODE_FIRST_LOOP,
+      'the runtime shim must try real Node before Electron');
+    assert.match(runtimeBody, /ELECTRON_RUN_AS_NODE=1 exec/,
+      'the runtime shim must keep the Electron fallback');
+  }
+});
+
+test('the POSIX launcher tries candidates in order and forwards fallback arguments', { skip: !POSIX }, async (t) => {
+  const home = tmpHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const hive = new HiveManager(() => home);
+  await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'claude', cwd: home });
+
+  const launcher = launcherIn(home);
+  const original = fs.readFileSync(launcher, 'utf8');
+  const candidatePaths = [
+    path.join(home, 'missing-first-node'),
+    path.join(home, 'missing-second-node'),
+    path.join(home, 'missing-third-node')
+  ];
+  const candidateText = '/opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node';
+  const candidateReplacement = candidatePaths.join(' ');
+  const fakeElectron = path.join(home, 'fake electron');
+  fs.writeFileSync(fakeElectron, '#!/bin/sh\nprintf "fallback:%s:%s\\n" "$1" "$2"\nexit 23\n', 'utf8');
+  fs.chmodSync(fakeElectron, 0o755);
+  const fallbackLauncher = path.join(home, 'fallback launcher');
+  fs.writeFileSync(fallbackLauncher, original
+    .replace(candidateText, candidateReplacement)
+    .replace(process.execPath, fakeElectron), 'utf8');
+  fs.chmodSync(fallbackLauncher, 0o755);
+
+  const fallback = spawnSync(fallbackLauncher, ['first value', 'second value'], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: STRIPPED_PATH }
+  });
+  assert.equal(fallback.status, 23);
+  assert.equal(fallback.stdout, 'fallback:first value:second value\n');
+  assert.equal(fallback.stderr, '');
+
+  const firstCandidate = path.join(home, 'first-real-node');
+  fs.writeFileSync(firstCandidate, '#!/bin/sh\nprintf "first:%s:%s\\n" "$1" "$2"\nexit 19\n', 'utf8');
+  fs.chmodSync(firstCandidate, 0o755);
+  const orderedLauncher = path.join(home, 'ordered launcher');
+  fs.writeFileSync(orderedLauncher, original
+    .replace(candidateText, [firstCandidate, ...candidatePaths.slice(1)].join(' '))
+    .replace(process.execPath, fakeElectron), 'utf8');
+  fs.chmodSync(orderedLauncher, 0o755);
+
+  const ordered = spawnSync(orderedLauncher, ['first value', 'second value'], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: STRIPPED_PATH }
+  });
+  assert.equal(ordered.status, 19);
+  assert.equal(ordered.stdout, 'first:first value:second value\n');
+  assert.equal(ordered.stderr, '');
+});
+
+test('Codex lifecycle config quotes every path with spaces', async (t) => {
+  const { home, harness } = isolatedHomes(t);
+  const spacedHarness = path.join(harness, 'harness with spaces');
+  fs.mkdirSync(spacedHarness, { recursive: true });
+  const hive = new HiveManager(() => spacedHarness);
+  hive.ensureHive();
+  const agentDir = path.join(spacedHarness, 'hive', 'agents', 'a1');
+  hive.installCodexHooks(agentDir, 'a1');
+
+  const launcher = path.join(spacedHarness, 'hive', 'bin', POSIX ? 'hive-node' : 'hive-node.cmd');
+  const shim = path.join(spacedHarness, 'hive', 'bin', 'cth-hook.cjs');
+  const config = fs.readFileSync(path.join(agentDir, '.codex', 'config.toml'), 'utf8');
+  const events = ['PreToolUse', 'PostToolUse', 'Stop', 'SubagentStop',
+    'SessionStart', 'UserPromptSubmit', 'PreCompact', 'PostCompact'];
+
+  for (const event of events) {
+    const block = config.match(new RegExp(`\\[\\[hooks\\.${event}\\]\\][\\s\\S]*?command = '([^']+)'`));
+    assert.ok(block, `${event} must have a generated command`);
+    assert.equal(block[1], `"${launcher}" "${shim}"`, `${event} must quote both paths`);
+
+    if (POSIX) {
+      const environment = { ...process.env, HOME: home, PATH: STRIPPED_PATH };
+      delete environment.HIVE_SOCK;
+      const result = await run(block[1], environment, event);
+      assert.equal(result.code, 0, `${event} failed: ${result.stderr}`);
+      assert.equal(result.stdout, '', `${event} wrote unexpected stdout`);
+      assert.equal(result.stderr, '', `${event} wrote unexpected stderr`);
+    }
+  }
 });
 
 test('the claude hook + statusLine commands run through the launcher', async (t) => {
